@@ -1,0 +1,54 @@
+name: RQM HTTPS verification
+description: Check an explicitly trusted Go application with fresh Go and OpenSSL HTTPS clients on loopback
+inputs:
+  project:
+    required: true
+    description: Trusted Go module directory inside the checked-out workspace
+  profile:
+    required: false
+    description: compatible or strict
+    default: compatible
+outputs:
+  evidence:
+    description: Local path to the JSON evidence file
+    value: ${{ steps.verify.outputs.evidence }}
+runs:
+  using: composite
+  steps:
+    - id: verify
+      shell: bash
+      env:
+        PROJECT: ${{ inputs.project }}
+        PROFILE: ${{ inputs.profile }}
+      run: |
+        set -euo pipefail
+        [[ "$PROFILE" == compatible || "$PROFILE" == strict ]]
+        workspace=$(cd "$GITHUB_WORKSPACE" && pwd -P)
+        project=$(cd "$workspace/$PROJECT" && pwd -P)
+        [[ "$project" == "$workspace" || "$project" == "$workspace/"* ]]
+        test -f "$project/go.mod"
+        cd "$GITHUB_ACTION_PATH"
+        make bootstrap build
+        export PATH="$PWD/.tools/go/bin:$PATH"
+        report=$(mktemp "$RUNNER_TEMP/rqm-https.XXXXXXXX")
+        echo "evidence=$report" >> "$GITHUB_OUTPUT"
+        bin/rqm-pqc verify_application --project "$project" --profile "$PROFILE" --json > "$report"
+        test -s "$report"
+        node --input-type=module - "$report" "$PROFILE" <<'JS'
+        import assert from 'node:assert/strict';
+        import {readFileSync} from 'node:fs';
+        const [, , file,profile]=process.argv;
+        const r=JSON.parse(readFileSync(file,'utf8'));
+        assert.equal(r.status,'passed');
+        assert.equal(r.profile,profile);
+        assert(r.application_version && r.application_runtime);
+        const fallback=profile==='strict'?'rejected':'classical';
+        assert.deepEqual(r.connections.map(c=>c.observed.outcome),['hybrid','hybrid',fallback,fallback]);
+        for(const [i,c] of r.connections.entries()){
+          assert.equal(c.profile,profile);
+          assert.equal(c.observed.client,['Go / hybrid capable','OpenSSL / hybrid capable','Go / X25519','OpenSSL / X25519'][i]);
+          if(c.observed.outcome==='rejected') continue;
+          assert.equal(c.observed.group,i<2?'X25519MLKEM768':'X25519');
+          assert(c.observed.authentication && c.observed.cipher && c.http_status===200);
+        }
+        JS

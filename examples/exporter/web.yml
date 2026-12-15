@@ -1,0 +1,5 @@
+tls_server_config:
+  cert_file: cert.pem
+  key_file: key.pem
+  min_version: TLS13
+  curve_preferences: [X25519]

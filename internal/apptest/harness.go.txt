@@ -1,0 +1,214 @@
+package APPPACKAGE
+
+import (
+	"bufio"
+	"bytes"
+	"context"
+	"crypto/ecdsa"
+	"crypto/elliptic"
+	"crypto/rand"
+	"crypto/tls"
+	"crypto/x509"
+	"encoding/json"
+	"encoding/pem"
+	"io"
+	"log"
+	"math/big"
+	"net"
+	"net/http"
+	"os"
+	"os/exec"
+	"path/filepath"
+	"runtime"
+	"strings"
+	"testing"
+	"time"
+)
+
+// This file runs only as a test overlay in a trusted project. All request and
+// response bodies stay in the process. Only fixed outcomes and numeric TLS
+// identifiers cross back into the CLI.
+type rqmResult struct {
+	Group, Cipher, Status int
+	Rejected              bool
+}
+type rqmNoGroup struct{ seen chan struct{} }
+
+func (w *rqmNoGroup) confirmed() bool {
+	select {
+	case <-w.seen:
+		return true
+	case <-time.After(time.Second):
+		return false
+	}
+}
+
+func (w *rqmNoGroup) Write(p []byte) (int, error) {
+	if bytes.Contains(p, []byte("tls: no key exchanges supported by both client and server")) {
+		select {
+		case w.seen <- struct{}{}:
+		default:
+		}
+	}
+	return len(p), nil
+}
+
+type rqmLimited struct{ bytes.Buffer }
+
+func (w *rqmLimited) Write(p []byte) (int, error) {
+	if w.Len()+len(p) > 2<<20 {
+		return 0, io.ErrShortBuffer
+	}
+	return w.Buffer.Write(p)
+}
+
+func TestRQMHTTPSOverlay(t *testing.T) {
+	dir := t.TempDir()
+	key, e := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
+	if e != nil {
+		t.Fatal("key generation")
+	}
+	leaf := &x509.Certificate{SerialNumber: big.NewInt(1), DNSNames: []string{"localhost"},
+		NotBefore: time.Now().Add(-time.Minute), NotAfter: time.Now().Add(time.Hour),
+		KeyUsage: x509.KeyUsageDigitalSignature, ExtKeyUsage: []x509.ExtKeyUsage{x509.ExtKeyUsageServerAuth}}
+	der, e := x509.CreateCertificate(rand.Reader, leaf, leaf, &key.PublicKey, key)
+	if e != nil {
+		t.Fatal("certificate")
+	}
+	cert := tls.Certificate{Certificate: [][]byte{der}, PrivateKey: key}
+	public := filepath.Join(dir, "public.pem")
+	if os.WriteFile(public, pem.EncodeToMemory(&pem.Block{Type: "CERTIFICATE", Bytes: der}), 0600) != nil {
+		t.Fatal("temporary certificate")
+	}
+	root, e := x509.ParseCertificate(der)
+	if e != nil {
+		t.Fatal("parse")
+	}
+	roots := x509.NewCertPool()
+	roots.AddCert(root)
+	result := []rqmResult{}
+	for _, legacy := range []bool{false, true} {
+		for _, ossl := range []bool{false, true} {
+			result = append(result, rqmRequest(t, cert, public, roots, legacy, ossl))
+		}
+	}
+	data, e := json.Marshal(struct {
+		Runtime string
+		Checks  []rqmResult
+	}{runtime.Version(), result})
+	if e != nil || os.WriteFile(os.Getenv("RQM_EVIDENCE"), data, 0600) != nil {
+		t.Fatal("evidence")
+	}
+}
+
+func rqmRequest(t *testing.T, cert tls.Certificate, public string, roots *x509.CertPool, legacy, ossl bool) rqmResult {
+	var missing rqmResult
+	ctx, cancel := context.WithTimeout(t.Context(), 8*time.Second)
+	defer cancel()
+	srv := NewServer()
+	if srv == nil {
+		return missing
+	}
+	seen := make(chan tls.ConnectionState, 1)
+	handler := srv.Handler
+	if handler == nil {
+		handler = http.DefaultServeMux
+	}
+	srv.Handler = http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.TLS != nil {
+			select {
+			case seen <- *r.TLS:
+			default:
+			}
+		}
+		handler.ServeHTTP(w, r)
+	})
+	reject := &rqmNoGroup{seen: make(chan struct{}, 1)}
+	srv.ErrorLog = log.New(reject, "", 0)
+	ln, e := net.Listen("tcp4", "127.0.0.1:0")
+	if e != nil {
+		return missing
+	}
+	done := make(chan struct{})
+	go func() { defer close(done); defer ln.Close(); _ = RQMSERVE(ln, srv, cert) }()
+	defer func() {
+		srv.Close()
+		ln.Close()
+		select {
+		case <-done:
+		case <-time.After(2 * time.Second):
+			t.Fatal("shutdown")
+		}
+	}()
+	addr := ln.Addr().String()
+	groups := []tls.CurveID{tls.X25519MLKEM768, tls.X25519}
+	offer := "X25519MLKEM768:X25519"
+	if legacy {
+		groups = groups[1:]
+		offer = "X25519"
+	}
+	const request = "GET / HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n"
+	var rd *bufio.Reader
+	var client tls.ConnectionState
+	if ossl {
+		cmd := exec.CommandContext(ctx, os.Getenv("RQM_PQC_OPENSSL"), "s_client", "-connect", addr, "-tls1_3", "-groups", offer, "-servername", "localhost", "-verify_hostname", "localhost", "-verify_return_error", "-CAfile", public, "-no-CApath", "-no-CAstore", "-quiet")
+		cmd.Env = []string{"OPENSSL_CONF=" + os.DevNull}
+		cmd.Stdin = strings.NewReader(request)
+		var out, stderr rqmLimited
+		cmd.Stdout = &out
+		cmd.Stderr = &stderr
+		if e = cmd.Run(); e != nil {
+			return rqmResult{Rejected: legacy && ctx.Err() == nil && strings.Contains(stderr.String(), "alert handshake failure") && reject.confirmed()}
+		}
+		rd = bufio.NewReader(&out)
+	} else {
+		d := tls.Dialer{Config: &tls.Config{ServerName: "localhost", RootCAs: roots, MinVersion: tls.VersionTLS13, CurvePreferences: groups}}
+		conn, e := d.DialContext(ctx, "tcp", addr)
+		if e != nil {
+			return rqmResult{Rejected: legacy && ctx.Err() == nil && strings.Contains(e.Error(), "remote error: tls: handshake failure") && reject.confirmed()}
+		}
+		defer conn.Close()
+		deadline, _ := ctx.Deadline()
+		conn.SetDeadline(deadline)
+		client = conn.(*tls.Conn).ConnectionState()
+		if len(client.VerifiedChains) == 0 || client.DidResume {
+			return missing
+		}
+		if _, e = io.WriteString(conn, request); e != nil {
+			return missing
+		}
+		rd = bufio.NewReader(io.LimitReader(conn, 2<<20))
+	}
+	resp, e := http.ReadResponse(rd, nil)
+	if e != nil {
+		return missing
+	}
+	defer resp.Body.Close()
+	n, e := io.Copy(io.Discard, io.LimitReader(resp.Body, (1<<20)+1))
+	if e != nil || n == 0 || n > 1<<20 || resp.StatusCode != http.StatusOK {
+		return missing
+	}
+	select {
+	case st := <-seen:
+		if !st.HandshakeComplete || st.Version != tls.VersionTLS13 || st.DidResume || (!ossl && (client.CurveID != st.CurveID || client.CipherSuite != st.CipherSuite)) {
+			return missing
+		}
+		return rqmResult{Group: int(st.CurveID), Cipher: int(st.CipherSuite), Status: resp.StatusCode}
+	default:
+		return missing
+	}
+}
+
+func rqmServeTLS(ln net.Listener, srv *http.Server, cert tls.Certificate) error {
+	cfg := srv.TLSConfig
+	if cfg == nil {
+		cfg = &tls.Config{}
+	}
+	if len(cfg.Certificates) != 0 || cfg.GetCertificate != nil || cfg.GetConfigForClient != nil || cfg.KeyLogWriter != nil {
+		return http.ErrServerClosed
+	}
+	cfg = cfg.Clone()
+	cfg.Certificates = []tls.Certificate{cert}
+	srv.TLSConfig = cfg
+	return srv.ServeTLS(ln, "", "")
+}

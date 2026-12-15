@@ -1,0 +1,10 @@
+{
+  "name": "@rqm-technologies/post-quantum-cryptography",
+  "version": "0.3.1",
+  "private": true,
+  "license": "Apache-2.0",
+  "type": "module",
+  "engines": {"node": ">=22"},
+  "devDependencies": {"ajv": "8.20.0"},
+  "scripts": {"test": "make check", "package": "node scripts/package.mjs"}
+}

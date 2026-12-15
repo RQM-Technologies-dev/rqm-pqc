@@ -1,0 +1,4 @@
+Post-Quantum Cryptography by RQM Technologies
+Copyright 2026 RQM Technologies LLC
+The local engine links OpenSSL 3.5 LTS under the Apache License 2.0.
+The host manifests reference a local executable. Native release archives include OpenSSL and Go dependencies. See the bundled licenses.
